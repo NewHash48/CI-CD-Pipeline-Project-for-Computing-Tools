@@ -1,0 +1,81 @@
+name: Build, deploy, and verify
+
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to local Docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      DOCKER_HOST: unix:///var/run/docker.sock
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.12.2"
+          terraform_wrapper: false
+
+      - name: Build the application image
+        run: |
+          mkdir -p evidence
+          docker build --build-arg "APP_REVISION=$GITHUB_SHA" --tag "study-planner:$GITHUB_SHA" .
+          image_id=$(docker image inspect --format '{{.Id}}' "study-planner:$GITHUB_SHA")
+          echo "$image_id" | tee evidence/image.txt
+          echo "TF_VAR_image_id=$image_id" >> "$GITHUB_ENV"
+
+      - name: Initialize and validate Terraform
+        run: |
+          terraform fmt -check
+          terraform init -no-color
+          terraform validate -no-color
+
+      - name: Apply Terraform and list the created resources
+        id: apply
+        run: |
+          terraform apply -input=false -auto-approve -no-color | tee evidence/apply.txt
+          terraform state list | tee evidence/resources.txt
+
+      - name: Verify the container and its HTTP responses
+        run: |
+          container_id=$(terraform output -raw container_id)
+          test "$(docker inspect --format '{{.State.Status}}' "$container_id")" = running
+          test "$(docker inspect --format '{{.Image}}' "$container_id")" = "$TF_VAR_image_id"
+          docker ps --filter "id=$container_id" --format '{{.Names}} | {{.Status}} | {{.Ports}}' | tee evidence/docker.txt
+          python3 scripts/verify.py "$(terraform output -raw app_url)" "$GITHUB_SHA" | tee evidence/http.txt
+
+      - name: Remove the demonstration resources
+        if: ${{ always() && (steps.apply.outcome == 'success' || steps.apply.outcome == 'failure') }}
+        run: terraform destroy -input=false -auto-approve -no-color | tee evidence/destroy.txt
+
+      - name: Create the Canvas report from the verified results
+        env:
+          GROUP_MEMBERS: ${{ vars.GROUP_MEMBERS || 'Nazmus Sakeeb' }}
+        run: |
+          python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/report-packages" reportlab==4.4.9
+          PYTHONPATH="$RUNNER_TEMP/report-packages" python3 scripts/report.py
+          test -s evidence/CICD_Report.pdf
+
+      - name: Upload the Canvas report and raw logs
+        uses: actions/upload-artifact@v6
+        with:
+          name: canvas-report
+          path: evidence/
+          if-no-files-found: error
+          overwrite: true
