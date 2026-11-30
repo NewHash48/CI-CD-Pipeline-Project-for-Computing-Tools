@@ -1,0 +1,8 @@
+FROM python:3.12-slim
+WORKDIR /app
+COPY app.py .
+ARG APP_REVISION=local
+ENV APP_REVISION=${APP_REVISION}
+USER 65532:65532
+EXPOSE 8080
+CMD ["python", "-u", "app.py"]
